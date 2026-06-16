@@ -13,10 +13,23 @@ RVVM     ?= $(HOME)/repos/RVVM/release.darwin.arm64/rvvm_arm64
 
 LJ_DEFS  := -DLUAJIT_SECURITY_PRNG=0 -DLJ_RVVM_MCODE=1 -DLUAJIT_USE_SYSMALLOC=1
 
+# Small-RAM tuning. The firmware's address-space high-water (and thus the
+# minimum `-mem` RVVM needs) = code + bss + heap + stack. Defaults here
+# target ~8 MiB total:
+#   HEAP_SIZE       picolibc sbrk heap; sits below the stack so it sets the
+#                   floor. 2 MiB is ample for an interactive REPL.
+#   GFX_VRAM_BYTES  virtio-gpu buffer baked into libhal's BSS. This firmware
+#                   uses RVVM's Bochs display (renders to device VRAM), so the
+#                   virtio-gpu buffer is allocated-but-unused — shrink it to
+#                   1 MiB (still covers 640x400). The JIT mcode pool is set in
+#                   main.c (MCODE_POOL_SZ).
+HEAP_SIZE      ?= 0x400000
+GFX_VRAM_BYTES ?= 0x100000
+
 CFLAGS   := -Os -ffreestanding -fno-stack-protector -fno-pie \
             -mcmodel=medany -nostdlib \
             -Wall -Wextra -Wno-unused-parameter \
-            -DHAL_PICOLIBC $(LJ_DEFS) \
+            -DHAL_PICOLIBC $(LJ_DEFS) -DRVVM_HEAP_SIZE=$(HEAP_SIZE) \
             -isystem $(PICOLIBC)/include \
             -I$(HAL)/include -I$(LUAJIT) -I.
 
@@ -35,7 +48,8 @@ build/%.o: %.c
 obj: build/main.o
 
 $(HAL)/libhal.a:
-	$(MAKE) -C $(HAL) HAL_PICOLIBC=min
+	$(MAKE) -C $(HAL) HAL_PICOLIBC=min \
+	    HAL_EXTRA_CFLAGS="-DVIRTIO_GPU_VRAM_BYTES=$(GFX_VRAM_BYTES)"
 
 firmware.elf: $(OBJS) $(HAL)/libhal.a $(LUAJIT)/libluajit.a $(PICOLIBC)/lib/libc.a
 	$(CC) $(LDFLAGS) -o $@ $(OBJS) \

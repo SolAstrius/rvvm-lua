@@ -33,8 +33,21 @@
 
 #include "font_8x16.h"
 
+/* picolibc heap size, handed to link.ld through its DEFINED(__heap_size)
+ * override. We publish the symbol from this object rather than via
+ * -Wl,--defsym because zig cc rejects that linker arg. The heap sits
+ * below the stack, so this value sets the firmware's address-space
+ * high-water mark and therefore the minimum RVVM `-mem`. Override from
+ * the Makefile with -DRVVM_HEAP_SIZE=... */
+#ifndef RVVM_HEAP_SIZE
+#define RVVM_HEAP_SIZE 0x400000   /* 4 MiB (Makefile HEAP_SIZE overrides) */
+#endif
+#define RVVM_STR_(x) #x
+#define RVVM_STR(x)  RVVM_STR_(x)
+__asm__(".global __heap_size_req\n.equ __heap_size_req, " RVVM_STR(RVVM_HEAP_SIZE));
+
 /* ---- JIT executable-memory pool (lj_mcode.c -> rvvm_mcode_alloc) ---------- */
-#define MCODE_POOL_SZ (8u * 1024u * 1024u)
+#define MCODE_POOL_SZ (2u * 1024u * 1024u)
 static uint8_t mcode_pool[MCODE_POOL_SZ] __attribute__((aligned(4096)));
 static size_t  mcode_off = 0;
 
