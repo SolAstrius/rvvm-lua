@@ -1,13 +1,14 @@
 /*
- * LuaJIT bare-metal firmware for RVVM — GUI build.
+ * LuaJIT bare-metal firmware for RVVM.
  *
- * Same LuaJIT-on-picolibc-on-rvvm-hal stack as the UART REPL, but the console
- * is rendered to the framebuffer (Bochs Display / simple-framebuffer) via the
- * HAL's gfx_text, and input comes from the HID keyboard (RVVM's i2c-HID) shown
- * in the RVVM/Cocoa window. UART stays wired in parallel: output mirrors to it
- * and it's accepted as a second input source (handy for scripted testing).
+ * One firmware, two faces: when a display is present it renders the REPL to the
+ * framebuffer (Bochs Display / simple-framebuffer) via the HAL's gfx_text and
+ * takes input from the HID keyboard (RVVM's i2c-HID); when headless it's a pure
+ * UART REPL. Output always mirrors to the UART and UART input is accepted in
+ * parallel, so the same binary is both window-interactive and scriptable.
  *
- * Run:  rvvm firmware.bin -bochs_display -nonet -nosound
+ * Run:  rvvm firmware.bin -bochs_display -nonet -nosound   (GUI)
+ *       rvvm firmware.bin -nogui -nonet -nosound           (headless/UART)
  */
 #include <stdio.h>
 #include <stdint.h>

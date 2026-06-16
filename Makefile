@@ -1,4 +1,6 @@
-# LuaJIT bare-metal firmware for RVVM — GUI (framebuffer + HID) build.
+# LuaJIT bare-metal firmware for RVVM.
+# One firmware: renders to the framebuffer (gfx_text) with HID keyboard when a
+# display is present, and falls back to a pure UART REPL when headless.
 # Links our main.o + rvvm-hal + cross-built LuaJIT + picolibc-std.
 HAL      := $(HOME)/repos/rvvm-hal
 LUAJIT   := $(HOME)/repos/luajit-riscv/src
@@ -43,10 +45,15 @@ firmware.bin: firmware.elf
 	$(OBJCOPY) -O binary $< $@
 	@printf '\nBuilt %s (%s bytes)\n' "$@" "$$(stat -f%z $@ 2>/dev/null || stat -c%s $@)"
 
+# GUI window: Bochs framebuffer console + HID keyboard.
 run: firmware.bin
 	$(RVVM) firmware.bin -bochs_display -nonet -nosound
+
+# Headless: same firmware, UART-only REPL (no window).
+run-headless: firmware.bin
+	$(RVVM) firmware.bin -nogui -nonet -nosound
 
 clean:
 	rm -rf build firmware.elf firmware.bin
 
-.PHONY: all run clean
+.PHONY: all run run-headless clean

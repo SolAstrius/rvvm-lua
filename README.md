@@ -1,9 +1,10 @@
-# rvvm-lua-gui
+# rvvm-lua
 
-**LuaJIT running bare-metal on RISC-V**, with a framebuffer text console and
-keyboard — no OS underneath. A freestanding firmware for the
-[RVVM](https://github.com/LekKit/RVVM) emulator that boots straight into an
-interactive LuaJIT REPL rendered on the guest's display.
+**LuaJIT running bare-metal on RISC-V** — no OS underneath. A single
+freestanding firmware for the [RVVM](https://github.com/LekKit/RVVM) emulator
+that boots straight into an interactive LuaJIT REPL. It renders to the guest
+framebuffer with HID keyboard input when a display is present, and falls back
+to a pure UART REPL when run headless — same binary either way.
 
 ```
 === LuaJIT on RVVM (bare metal, framebuffer console) ===
@@ -45,12 +46,13 @@ parallel, so the same firmware is both window-interactive and scriptable.
 ## Build & run
 
 ```sh
-make LUAJIT=$HOME/repos/luajit-riscv/src     # link against the JIT-enabled lib
-make run                                     # rvvm firmware.bin -bochs_display ...
+make                  # build firmware.bin (links the JIT-enabled libluajit.a)
+make run              # GUI window: framebuffer console + HID keyboard
+make run-headless     # same binary, UART-only REPL (no window)
 ```
 
-`make run` opens the RVVM window; type Lua into it. For headless/scripted use,
-feed stdin (UART) and read stdout.
+`make run` opens the RVVM window — type Lua into it. `make run-headless` runs
+the identical firmware as a UART REPL; feed stdin and read stdout to script it.
 
 ## License
 
