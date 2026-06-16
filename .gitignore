@@ -3,3 +3,7 @@ build/
 *.o
 firmware.elf
 firmware.bin
+*.gz
+
+# macOS
+.DS_Store
