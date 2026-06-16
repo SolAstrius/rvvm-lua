@@ -23,6 +23,7 @@
 #include "gfx.h"
 #include "gfx_text.h"
 #include "hid.h"
+#include "irq.h"
 #include "rvvm.h"
 
 #include "lua.h"
@@ -216,7 +217,55 @@ static char usage_to_ascii(uint8_t u, bool shift)
     }
 }
 
-/* ---- line input from keyboard (+ UART as a parallel source) -------------- */
+/* ---- interrupt-fed input ring -------------------------------------------- */
+/* Both input sources — the i2c-HID keyboard and the UART — are wired
+ * through the PLIC (see kmain). Their handlers run in interrupt context
+ * and must stay short, so they do the bare minimum: translate to ASCII
+ * and push one byte into this ring. The REPL (main context) drains the
+ * ring, doing the echo / line-editing / framebuffer work. That keeps the
+ * console state single-writer and lets the hart sleep in wfi between
+ * keystrokes instead of spinning.
+ *
+ * Single-producer (whichever ISR fired) / single-consumer (the REPL)
+ * lockless ring: 32-bit aligned head/tail are written by exactly one
+ * side each, so on a single hart no lock is needed. */
+#define IN_RING_SZ 256u                 /* power of two */
+static volatile uint8_t  in_ring[IN_RING_SZ];
+static volatile uint32_t in_head;       /* consumer advances */
+static volatile uint32_t in_tail;       /* producer (ISR) advances */
+
+/* Set once kmain has wired at least one PLIC input source. When false
+ * (PLIC/UART interrupt unavailable) the REPL polls instead of sleeping,
+ * so it can never wfi with nothing able to wake it. */
+static bool input_irq_driven = false;
+
+static void in_push(uint8_t c)          /* ISR context */
+{
+    uint32_t tail = in_tail;
+    uint32_t next = (tail + 1u) & (IN_RING_SZ - 1u);
+    if (next == in_head) {
+        return;                         /* full — drop (REPL can't keep up) */
+    }
+    in_ring[tail] = c;
+    in_tail = next;
+}
+
+static int in_pop(void)                 /* main context */
+{
+    if (in_head == in_tail) {
+        return -1;
+    }
+    uint8_t c = in_ring[in_head];
+    in_head = (in_head + 1u) & (IN_RING_SZ - 1u);
+    return (int)c;
+}
+
+static bool in_empty(void)
+{
+    return in_head == in_tail;
+}
+
+/* ---- line editing (main context) ----------------------------------------- */
 static char line_buf[512];
 static int  line_len   = 0;
 static bool line_ready = false;
@@ -238,6 +287,7 @@ static void feed_char(char c)
     }
 }
 
+/* ---- interrupt handlers (push only; no console/render work here) ---------- */
 static void key_cb(uint8_t usage, bool pressed, void *ctx)
 {
     (void)ctx;
@@ -250,23 +300,62 @@ static void key_cb(uint8_t usage, bool pressed, void *ctx)
     }
     char c = usage_to_ascii(usage, shift_down);
     if (c) {
-        feed_char(c);
+        in_push((uint8_t)c);
     }
 }
 
+/* UART RX-data interrupt: drain the FIFO so LSR.DR (and the PLIC source)
+ * de-asserts, queuing every byte for the REPL. */
+static void uart_rx_irq(uint32_t source, void *ctx)
+{
+    (void)source;
+    (void)ctx;
+    int uc;
+    while ((uc = uart_getc_nb()) >= 0) {
+        in_push((uint8_t)uc);
+    }
+}
+
+/* Block until a full line is entered, sleeping in wfi between events.
+ * Input arrives via interrupts (keyboard + UART) into in_ring; we drain
+ * it here, then idle. The disable/check/wfi/enable dance closes the
+ * lost-wakeup window: with interrupts masked, a byte that arrives after
+ * the emptiness check still leaves its PLIC source pending, so wfi
+ * returns immediately rather than sleeping through it. */
 static const char *get_line(void)
 {
     line_len   = 0;
     line_ready = false;
-    while (!line_ready) {
-        if (kb_up) {
-            hid_kb_poll(&kb, key_cb, NULL);
+    for (;;) {
+        int c;
+        /* Stop at the newline: feed_char sets line_ready, and any bytes
+         * already queued past it must stay in the ring for the next
+         * get_line() rather than being appended to this line. */
+        while (!line_ready && (c = in_pop()) >= 0) {
+            feed_char((char)c);
         }
-        int uc = uart_getc_nb(); /* parallel UART input */
-        if (uc >= 0) {
-            feed_char((char)uc);
+        if (line_ready) {
+            break;
         }
         con_render();
+
+        if (input_irq_driven) {
+            irq_global_disable();
+            if (in_empty() && !line_ready) {
+                __asm__ volatile ("wfi");
+            }
+            irq_global_enable();
+        } else {
+            /* No interrupt source wired — poll the devices into the ring
+             * (key_cb / in_push run in this context just fine). */
+            if (kb_up) {
+                hid_kb_poll(&kb, key_cb, NULL);
+            }
+            int uc;
+            while ((uc = uart_getc_nb()) >= 0) {
+                in_push((uint8_t)uc);
+            }
+        }
     }
     line_buf[line_len] = '\0';
     return line_buf;
@@ -357,14 +446,16 @@ void kmain(uint64_t hartid, uint64_t fdt_addr)
     uart_init(0);
 
     fdt_t fdt;
+    uint32_t uart_off = UINT32_MAX, plic_off = UINT32_MAX;
+    uint64_t plic_at  = 0;
     bool  have_fdt = fdt_init(&fdt, (const void *)(uintptr_t)fdt_addr);
     if (have_fdt) {
         uint64_t at = 0;
-        uint32_t off = fdt_find_compatible(&fdt, "ns16550a");
-        if (off != UINT32_MAX && fdt_node_reg64(&fdt, off, 0, &at, NULL)) {
+        uart_off = fdt_find_compatible(&fdt, "ns16550a");
+        if (uart_off != UINT32_MAX && fdt_node_reg64(&fdt, uart_off, 0, &at, NULL)) {
             uart_init((uintptr_t)at);
         }
-        off = fdt_find_compatible(&fdt, "pci-host-ecam-generic");
+        uint32_t off = fdt_find_compatible(&fdt, "pci-host-ecam-generic");
         if (off != UINT32_MAX && fdt_node_reg64(&fdt, off, 0, &at, NULL)) {
             pci_init((uintptr_t)at);
         }
@@ -372,9 +463,11 @@ void kmain(uint64_t hartid, uint64_t fdt_addr)
         if (off != UINT32_MAX && fdt_node_reg64(&fdt, off, 0, &at, NULL)) {
             i2c_init((uintptr_t)at);
         }
+        plic_off = fdt_find_compatible(&fdt, "sifive,plic-1.0.0");
+        if (plic_off != UINT32_MAX) {
+            fdt_node_reg64(&fdt, plic_off, 0, &plic_at, NULL);
+        }
     }
-
-    uart_irq_rx_enable(true); /* arm RVVM's UART RX for the parallel input path */
 
     if (have_fdt && gfx_init_fdt(&g, &fdt, 640, 400)) {
         gfx_fill(&g, 0x00000000u);
@@ -383,10 +476,38 @@ void kmain(uint64_t hartid, uint64_t fdt_addr)
         kb_up  = hid_kb_init_fdt(&kb, &fdt);
     }
 
+    /* Interrupt-driven input: both the keyboard and the UART deliver
+     * bytes through the PLIC, so the REPL can sleep in wfi instead of
+     * polling. Source numbers come from the device tree / PCI config —
+     * never hardcoded. irq_init() claims the trap vector and arms the
+     * external-interrupt CSR bit; irq_global_enable() (last) flips on
+     * mstatus.MIE once every source is wired. */
+    uint32_t uart_src = 0, kbd_src = 0;
+    if (have_fdt && plic_off != UINT32_MAX) {
+        irq_init((uintptr_t)plic_at);
+
+        uart_src = fdt_node_interrupt(&fdt, uart_off);
+        if (uart_src) {
+            irq_register(uart_src, uart_rx_irq, NULL);
+            irq_set_priority(uart_src, 3);
+            irq_enable(uart_src);
+            uart_irq_rx_enable(true);   /* arm the NS16550A RX-data IRQ */
+        }
+
+        if (kb_up) {
+            kbd_src = hid_kb_irq_attach(&kb, &fdt, key_cb, NULL);
+        }
+
+        irq_global_enable();
+        input_irq_driven = (uart_src != 0) || (kbd_src != 0);
+    }
+
     con_puts("=== LuaJIT on RVVM (bare metal, framebuffer console) ===\n");
     con_puts(LUAJIT_VERSION "  --  riscv64, picolibc, rvvm-hal\n");
     con_puts(gfx_up ? "gfx: up. " : "gfx: HEADLESS. ");
-    con_puts(kb_up ? "keyboard: ready.\n\n" : "keyboard: none (use UART).\n\n");
+    con_puts(kb_up ? "keyboard: ready. " : "keyboard: none (use UART). ");
+    con_puts(input_irq_driven ? "input: irq-driven (wfi idle).\n\n"
+                              : "input: polled.\n\n");
 
     lua_State *L = luaL_newstate();
     if (!L) {
